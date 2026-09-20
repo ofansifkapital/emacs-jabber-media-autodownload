@@ -1,4 +1,4 @@
-;;; jabber-media-autodownload.el --- auto-save jabber.el media attachments  -*- lexical-binding: t; -*-
+;;; emacs-jabber-media-autodownload.el --- auto-save jabber.el media attachments  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  OfansifKapital
 
@@ -309,4 +309,4 @@ catch-up completes."
                  #'jabber-media-autodownload--on-sync-complete))))
 
 (provide 'jabber-media-autodownload)
-;;; jabber-media-autodownload.el ends here
+;;; emacs-jabber-media-autodownload.el ends here
