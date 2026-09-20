@@ -1,0 +1,80 @@
+#+title: jabber-media-autodownload
+
+An external companion package for [[https://git.thanosapollo.org/emacs-jabber][jabber.el]]: automatically save media
+file attachments from your chats to a local directory, so they
+survive server-side archive (MAM) flushing and link rot.
+
+* Why
+
+jabber.el keeps chat history in a local SQLite database, but
+attachment *files* live on remote hosts with limited retention:
+server-side MAM archives get flushed, and upload services expire
+files.  Months later, a link in your history can be a dead end.
+This package periodically sweeps the history database and saves the
+attachments it has not saved yet into a local directory, using the
+same timestamps as your chat history, so nothing rots away.
+
+* Features
+
+- Collects ~jabber:x:oob~ attachment URLs (what slidge gateways —
+  slidgnal (Signal), matridge (Matrix), etc. — stamp on every
+  attachment) for both live and MAM-archived messages, plus OMEMO
+  ~aesgcm://~ links from message bodies, which are fetched through
+  their HTTPS transport and decrypted.
+- Downloads are throttled through =url-queue=; sweeps run
+  automatically after each MAM catch-up completes, or on demand with
+  ~M-x jabber-media-autodownload-sweep~.
+- File names follow Denote's file-naming scheme,
+  ~<identifier>==<signature>--<title>~: the message's stored UTC
+  timestamp, a short hash of the URL, and the attachment's base name.
+  The name is a pure function of (URL, timestamp), so re-sweeps never
+  refetch or overwrite, and the download directory lists
+  chronologically.
+
+* Requirements
+
+- jabber.el (tested with 0.13.2 and 0.14.x)
+- Emacs 29.1 or later (built-in =sqlite= support, =url-queue=)
+
+* Installation
+
+Clone this repository somewhere on your =load-path=, then:
+
+#+begin_src emacs-lisp
+  (with-eval-after-load 'jabber
+    (require 'jabber-media-autodownload)
+    (jabber-media-autodownload-mode 1))
+#+end_src
+
+Adjust the download directory if the default
+(=~/.config/emacs/jabber/media/=) does not suit you:
+
+#+begin_src emacs-lisp
+  (setq jabber-media-autodownload-directory "~/jabber/media/")
+#+end_src
+
+* Usage
+
+Attachment collection happens during a =sweep=, which reads the
+message history database and downloads every attachment whose
+deterministic destination file does not exist yet.  A sweep runs
+automatically after every MAM catch-up completes; run it manually
+any time with ~M-x jabber-media-autodownload-sweep~.
+
+Files are named ~<message-timestamp>==<url-hash>--<basename>~ (the
+Denote file-naming scheme), e.g.
+=20260416T071417==2f4a9c8d--photo.jpg=.  The name is a pure function
+of (URL, timestamp), so re-sweeps never refetch or overwrite, and
+the download directory lists chronologically.
+
+* Security notes
+
+- Only =http=, =https= and =aesgcm= URLs are fetched; =aesgcm://=
+  links are decrypted locally with the OMEMO module of jabber.el.
+- Downloads are size-capped by
+  ~jabber-media-autodownload-max-bytes~ (50 MiB by default).
+- In-flight downloads are deduplicated per destination file, and
+  completed files are written to a temporary name and renamed into
+  place, so two overlapping sweeps can never corrupt a file.
+- All timestamps are handled in UTC, so file names are stable
+  regardless of the local timezone or DST.
