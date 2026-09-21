@@ -36,6 +36,24 @@ same timestamps as your chat history, so nothing rots away.
 - jabber.el (tested with 0.13.2 and 0.14.x)
 - Emacs 29.1 or later (built-in =sqlite= support, =url-queue=)
 
+* Repository layout
+
+Following jabber.el's own layout: the package source lives in
+=lisp/emacs-jabber-media-autodownload.el= and the ERT test suite in
+=tests/jabber-test-media-autodownload.el=.
+
+* Testing
+
+#+begin_src sh
+  make test          # ERT suite (expects jabber.el checkout at ../emacs-jabber)
+  make compile       # byte-compile with warnings as errors
+  make checkdoc
+#+end_src
+
+The =JABBER_LISP= make variable points at a jabber.el source tree
+(default =../emacs-jabber/lisp=); override it if your checkout lives
+elsewhere: =make test JABBER_LISP=/path/to/emacs-jabber/lisp=.
+
 * Installation
 
 Clone this repository somewhere on your =load-path=, then:
