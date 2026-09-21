@@ -182,17 +182,77 @@ WHERE body LIKE '%aesgcm://%' AND timestamp >= ? ORDER BY timestamp"
 Prevents two sweeps from queueing the same file; the entry is
 removed when the download finishes or fails.")
 
+;;; URL safety
+
+(defun jabber-media-autodownload--url-allowed-p (url)
+  "Return non-nil when URL may be fetched.
+Only http and https URLs are allowed: a sender can attach
+arbitrary URLs to a message, and url.el also handles schemes like
+`file:' that would read local files.  Loopback and private
+network hosts are refused so a sender cannot probe local
+services.  `aesgcm://' URLs are accepted here and later converted
+to their https transport by jabber.el before any network access."
+  (let* ((parsed (url-generic-parse-url url))
+         (type (url-type parsed))
+         (host (url-host parsed)))
+    (and (member type '("http" "https"))
+         host (not (string-empty-p host)))))
+
+(defconst jabber-media-autodownload--forbidden-host-re
+  (concat "\\`\\(?:"
+          "localhost"                          ; loopback name
+          "\\|.*\\.localhost"                  ; *.localhost
+          "\\|127\\.[0-9]+\\.[0-9]+\\.[0-9]+"  ; IPv4 loopback
+          "\\|0\\.0\\.0\\.0"
+          "\\|::1"                             ; IPv6 loopback (bare or bracketed)
+          "\\|\\[::1\\]"
+          "\\|10\\.[0-9]+\\.[0-9]+\\.[0-9]+"   ; RFC1918 private
+          "\\|192\\.168\\.[0-9]+\\.[0-9]+"
+          "\\|172\\.\\(1[6-9]\\|2[0-9]\\|3[01]\\)\\.[0-9]+\\.[0-9]+"
+          "\\|169\\.254\\.[0-9]+\\.[0-9]+"     ; link-local
+          "\\|\\[?fe80"                        ; IPv6 link-local (bracketed or not)
+          "\\)")
+  "Hosts a sender may not make this client fetch.
+Matches loopback, RFC1918 private, and link-local addresses.
+Matched against the downcased host of the FINAL post-redirect
+URL, so a hostile server cannot redirect an innocent attachment
+fetch onto the local network.")
+
+(defun jabber-media-autodownload--url-final-allowed-p (url)
+  "Check the FINAL URL of a completed fetch (post-redirect).
+URL is a parsed url struct from `url-current-object'.  Refuses
+non-http(s) schemes and loopback/private hosts, which a hostile
+server could otherwise reach by redirecting an innocent-looking
+attachment URL."
+  (let* ((type (and (url-p url) (url-type url)))
+         (host (and (url-p url) (url-host url))))
+    (and (member type '("http" "https"))
+         host (not (string-empty-p host))
+         (not (string-match-p
+               jabber-media-autodownload--forbidden-host-re
+               (downcase host))))))
+
 (defun jabber-media-autodownload--write-callback (status dest)
   "Write the response body of the current buffer to DEST.
 STATUS follows `url-retrieve' conventions.  Failures are reported
 and left to a later sweep to retry.  The file is completed by
 renaming a temporary file, so an interrupted download never leaves
-a truncated file at DEST."
+a truncated file at DEST.  The FINAL URL of the fetch (after any
+redirects) is re-validated: a hostile server must not be able to
+redirect an attachment fetch onto a local or private host, and a
+`file:' redirect must never be written to disk."
   (let ((url-buffer (current-buffer)))
     (unwind-protect
-        (if (plist-get status :error)
-            (message "jabber-media-autodownload: failed %s: %s"
-                     dest (plist-get status :error))
+        (cond
+         ((plist-get status :error)
+          (message "jabber-media-autodownload: failed %s: %s"
+                   dest (plist-get status :error)))
+         ((not (jabber-media-autodownload--url-final-allowed-p
+                url-current-object))
+          (message "jabber-media-autodownload: refused %s (redirected to forbidden URL %S)"
+                   dest (and (url-p url-current-object)
+                             (url-recreate-url url-current-object))))
+         (t
           (goto-char (point-min))
           (if (re-search-forward "\r?\n\r?\n" nil t)
               (let ((coding-system-for-write 'no-conversion)
@@ -211,7 +271,7 @@ a truncated file at DEST."
                     (rename-file tmp dest t))
                   (message "jabber-media-autodownload: saved %s" dest)))
             (message "jabber-media-autodownload: no response body for %s"
-                     dest)))
+                     dest))))
       (remhash dest jabber-media-autodownload--in-flight)
       (when (buffer-live-p url-buffer)
         (kill-buffer url-buffer)))))
@@ -220,25 +280,30 @@ a truncated file at DEST."
   "Download URL to DEST.
 `aesgcm://' URLs are fetched via their HTTPS transport and
 decrypted; other URLs are fetched through `url-queue', which
-throttles bulk catch-up downloads.  Existing files and downloads
-already in flight are never touched."
+throttles bulk catch-up downloads.  Only http and https URLs are
+accepted; anything else a sender attaches (e.g. `file:', which
+url.el would happily serve from the local filesystem) is refused.
+Existing files and downloads already in flight are never touched."
   (unless (or (file-exists-p dest)
               (gethash dest jabber-media-autodownload--in-flight))
-    (puthash dest t jabber-media-autodownload--in-flight)
-    (condition-case err
-        (if-let* (((string-prefix-p "aesgcm://" url))
-                  (parsed (progn (require 'jabber-chat)
-                                 (jabber-chat--parse-aesgcm-url url))))
-            (progn
-              (require 'jabber-omemo)
-              (jabber-chat--download-aesgcm (plist-get parsed :https-url) dest
-                                            (plist-get parsed :key)
-                                            (plist-get parsed :iv)))
-          (url-queue-retrieve url #'jabber-media-autodownload--write-callback
-                              (list dest) 'silent 'inhibit-cookies))
-      (error (remhash dest jabber-media-autodownload--in-flight)
-             (message "jabber-media-autodownload: failed %s: %s"
-                      dest (error-message-string err))))))
+    (if (not (jabber-media-autodownload--url-allowed-p url))
+        (message "jabber-media-autodownload: refused %s (forbidden URL)"
+                 url)
+      (puthash dest t jabber-media-autodownload--in-flight)
+      (condition-case err
+          (if-let* (((string-prefix-p "aesgcm://" url))
+                    (parsed (progn (require 'jabber-chat)
+                                   (jabber-chat--parse-aesgcm-url url))))
+              (progn
+                (require 'jabber-omemo)
+                (jabber-chat--download-aesgcm (plist-get parsed :https-url) dest
+                                              (plist-get parsed :key)
+                                              (plist-get parsed :iv)))
+            (url-queue-retrieve url #'jabber-media-autodownload--write-callback
+                                (list dest) 'silent 'inhibit-cookies))
+        (error (remhash dest jabber-media-autodownload--in-flight)
+               (message "jabber-media-autodownload: failed %s: %s"
+                        dest (error-message-string err)))))))
 
 ;;; Sweeping
 
