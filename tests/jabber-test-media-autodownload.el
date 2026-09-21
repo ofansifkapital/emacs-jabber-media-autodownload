@@ -210,9 +210,10 @@ timestamp wins regardless of the order rows were inserted."
 ;;; URL safety
 
 (ert-deftest jabber-test-media-url-scheme-gate ()
-  "Only http and https URLs pass the scheme gate."
+  "Only http, https, and aesgcm URLs pass the scheme gate."
   (dolist (case '(("http://example.org/photo.jpg" . t)
                   ("https://example.org/photo.jpg" . t)
+                  ("aesgcm://example.org/x#123" . t)   ; decrypted locally later
                   ("file:///etc/passwd" . nil)
                   ("ftp://example.org/a.zip" . nil)
                   ("data:text/html,hi" . nil)
@@ -221,7 +222,7 @@ timestamp wins regardless of the order rows were inserted."
                 (cdr case)))))
 
 (ert-deftest jabber-test-media-url-host-gate ()
-  "Loopback, private, and link-local hosts are refused."
+  "Loopback, private, and link-local hosts are refused at admission."
   (dolist (case '(("https://example.org/x.png" . t)
                   ("https://media.matrix.org/x.png" . t)
                   ("http://127.0.0.1/x" . nil)
@@ -236,8 +237,7 @@ timestamp wins regardless of the order rows were inserted."
                   ("http://169.254.169.254/x" . nil)
                   ("http://[::1]/x" . nil)
                   ("http://[fe80::1]/x" . nil)))
-    (should (eq (jabber-media-autodownload--url-final-allowed-p
-                 (url-generic-parse-url (car case)))
+    (should (eq (jabber-media-autodownload--url-allowed-p (car case))
                 (cdr case)))))
 
 (ert-deftest jabber-test-media-callback-refuses-file-redirect ()

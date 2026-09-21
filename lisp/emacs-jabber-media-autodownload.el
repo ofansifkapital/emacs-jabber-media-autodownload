@@ -187,20 +187,6 @@ removed when the download finishes or fails.")
 
 ;;; URL safety
 
-(defun jabber-media-autodownload--url-allowed-p (url)
-  "Return non-nil when URL may be fetched.
-Only http and https URLs are allowed: a sender can attach
-arbitrary URLs to a message, and url.el also handles schemes like
-`file:' that would read local files.  Loopback and private
-network hosts are refused so a sender cannot probe local
-services.  `aesgcm://' URLs are accepted here and later converted
-to their https transport by jabber.el before any network access."
-  (let* ((parsed (url-generic-parse-url url))
-         (type (url-type parsed))
-         (host (url-host parsed)))
-    (and (member type '("http" "https"))
-         host (not (string-empty-p host)))))
-
 (defconst jabber-media-autodownload--forbidden-host-re
   (concat "\\`\\(?:"
           "localhost"                          ; loopback name
@@ -215,11 +201,34 @@ to their https transport by jabber.el before any network access."
           "\\|169\\.254\\.[0-9]+\\.[0-9]+"     ; link-local
           "\\|\\[?fe80"                        ; IPv6 link-local (bracketed or not)
           "\\)")
-  "Hosts a sender may not make this client fetch.
-Matches loopback, RFC1918 private, and link-local addresses.
-Matched against the downcased host of the FINAL post-redirect
-URL, so a hostile server cannot redirect an innocent attachment
-fetch onto the local network.")
+  "Hosts this package must not make network requests to.
+Matched against the downcased host at admission (before any
+connection) and again against the downcased host of the FINAL
+post-redirect URL, so a hostile server cannot redirect an
+innocent attachment fetch onto the local network.  Note this
+filters hostnames only; a hostname outside these patterns that
+resolves to a private address is still blocked by the post-fetch
+check refusing what actually arrived.")
+
+(defun jabber-media-autodownload--url-allowed-p (url)
+  "Return non-nil when URL may be fetched.
+http and https are fetched directly; `aesgcm://' URLs are
+accepted here and converted to their https transport by
+jabber.el's parser before any network access.  A sender can
+attach arbitrary URLs to a message, and url.el also handles
+schemes like `file:' that would read local files, so everything
+else is refused.  Hosts resolving to loopback or private network
+addresses are refused at admission and again at the completed
+fetch."
+  (let* ((parsed (url-generic-parse-url url))
+         (type (url-type parsed))
+         (host (url-host parsed)))
+    (and (member type '("http" "https" "aesgcm"))
+         host (not (string-empty-p host))
+         (or (equal type "aesgcm")
+             (not (string-match-p
+                   jabber-media-autodownload--forbidden-host-re
+                   (downcase host)))))))
 
 (defun jabber-media-autodownload--url-final-allowed-p (url)
   "Check the FINAL URL of a completed fetch (post-redirect).
@@ -240,11 +249,13 @@ attachment URL."
 STATUS follows `url-retrieve' conventions.  Failures are reported
 and left to a later sweep to retry.  The file is completed by
 renaming a temporary file, so an interrupted download never leaves
-a truncated file at DEST.  The FINAL URL of the fetch (after any
+a truncated file at DEST; the temporary file is removed even when
+the rename fails.  The FINAL URL of the fetch (after any
 redirects) is re-validated: a hostile server must not be able to
 redirect an attachment fetch onto a local or private host, and a
 `file:' redirect must never be written to disk."
-  (let ((url-buffer (current-buffer)))
+  (let ((url-buffer (current-buffer))
+        tmp)
     (unwind-protect
         (cond
          ((plist-get status :error)
@@ -259,22 +270,34 @@ redirect an attachment fetch onto a local or private host, and a
           (goto-char (point-min))
           (if (re-search-forward "\r?\n\r?\n" nil t)
               (let ((coding-system-for-write 'no-conversion)
-                    (body (buffer-substring-no-properties
-                           (point) (point-max))))
+                    (body-bytes (- (point-max) (point))))
                 (if (and jabber-media-autodownload-max-bytes
-                         (> (string-bytes body)
-                            jabber-media-autodownload-max-bytes))
+                         (> body-bytes jabber-media-autodownload-max-bytes))
                     (message "jabber-media-autodownload: discarded %s (over %d bytes)"
                              dest jabber-media-autodownload-max-bytes)
-                  (let ((tmp (make-temp-file
-                              (concat dest ".part"))))
-                    (with-temp-file tmp
-                      (set-buffer-multibyte nil)
-                      (insert body))
-                    (rename-file tmp dest t))
-                  (message "jabber-media-autodownload: saved %s" dest)))
+                  ;; Copy the body only after the size check, into a
+                  ;; temporary file next to DEST, then rename: the
+                  ;; rename is atomic within the filesystem, so DEST is
+                  ;; never seen half-written; the temporary file is
+                  ;; removed on any failure path below.
+                  (setq tmp (make-temp-file (concat dest ".part")))
+                  (condition-case err
+                      (progn
+                        ;; Write directly from the response buffer; the
+                        ;; buffer is already unibyte (raw bytes).
+                        (write-region (point) (point-max) tmp nil 'silent)
+                        (rename-file tmp dest t)
+                        (setq tmp nil)
+                        (message "jabber-media-autodownload: saved %s" dest))
+                    (error
+                     (when (and tmp (file-exists-p tmp))
+                       (delete-file tmp))
+                     (message "jabber-media-autodownload: failed %s: %s"
+                              dest (error-message-string err))))))
             (message "jabber-media-autodownload: no response body for %s"
                      dest))))
+      (when (and tmp (file-exists-p tmp))
+        (ignore-errors (delete-file tmp)))
       (remhash dest jabber-media-autodownload--in-flight)
       (when (buffer-live-p url-buffer)
         (kill-buffer url-buffer)))))
