@@ -1,4 +1,4 @@
-;;; emacs-jabber-media-autodownload.el --- auto-save jabber.el media attachments  -*- lexical-binding: t; -*-
+;;; jabber-media-autodownload.el --- auto-save jabber.el media attachments  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  OfansifKapital
 
@@ -103,6 +103,14 @@ sweep can save attachments before the server flushes them."
 Responses larger than this are discarded; nil disables the limit."
   :type '(choice (natnum :tag "Maximum bytes")
                  (const :tag "Unlimited" nil))
+  :group 'jabber)
+
+(defcustom jabber-media-autodownload-interval 15
+  "Minutes between automatic sweeps while the mode is enabled.
+Sweeps are cheap: they read the local history database and skip
+files that already exist.  nil disables the periodic sweep."
+  :type '(choice (natnum :tag "Minutes")
+                 (const :tag "Off" nil))
   :group 'jabber)
 
 ;;; Pure helpers
@@ -373,7 +381,22 @@ whose deterministic destination file does not exist yet."
   "Sweep after MAM catch-up completes.  PEERS is ignored."
   (when (and (boundp 'jabber-media-autodownload-mode)
              jabber-media-autodownload-mode)
-    (ignore-errors (jabber-media-autodownload-sweep))))
+    (condition-case err
+        (jabber-media-autodownload-sweep)
+      (error (message "jabber-media-autodownload: sweep failed: %s"
+                      (error-message-string err))))))
+
+(defun jabber-media-autodownload--maybe-sweep ()
+  "Run a sweep when the history database is available.
+Called from the periodic timer; a missing database is not an
+error here (jabber.el may simply not have connected yet), but
+genuine sweep failures are reported."
+  (when (and (boundp 'jabber-db-path) (stringp jabber-db-path)
+             (file-exists-p jabber-db-path))
+    (condition-case err
+        (jabber-media-autodownload-sweep)
+      (error (message "jabber-media-autodownload: sweep failed: %s"
+                      (error-message-string err))))))
 
 ;;; Mode
 
@@ -381,11 +404,15 @@ whose deterministic destination file does not exist yet."
   "Non-nil when automatic saving of jabber.el media is active.
 Toggle with the function `jabber-media-autodownload-mode'.")
 
+(defvar jabber-media-autodownload--timer nil
+  "Periodic sweep timer, live while the mode is enabled.")
+
 (defun jabber-media-autodownload-mode (&optional arg)
   "Toggle automatic saving of jabber.el media attachments.
 Enable with a positive ARG, disable with zero or negative, toggle
 interactively.  When enabled, a sweep runs after every MAM
-catch-up completes."
+catch-up completes and every `jabber-media-autodownload-interval'
+minutes."
   (interactive "P")
   (setq jabber-media-autodownload-mode
         (if arg (> (prefix-numeric-value arg) 0)
@@ -394,10 +421,18 @@ catch-up completes."
    (jabber-media-autodownload-mode
     (require 'jabber-mam)
     (add-hook 'jabber-mam-sync-complete-functions
-              #'jabber-media-autodownload--on-sync-complete))
+              #'jabber-media-autodownload--on-sync-complete)
+    (when jabber-media-autodownload-interval
+      (setq jabber-media-autodownload--timer
+            (run-with-timer (* 60 jabber-media-autodownload-interval)
+                            (* 60 jabber-media-autodownload-interval)
+                            #'jabber-media-autodownload--maybe-sweep))))
    (t
+    (when jabber-media-autodownload--timer
+      (cancel-timer jabber-media-autodownload--timer)
+      (setq jabber-media-autodownload--timer nil))
     (remove-hook 'jabber-mam-sync-complete-functions
                  #'jabber-media-autodownload--on-sync-complete))))
 
 (provide 'jabber-media-autodownload)
-;;; emacs-jabber-media-autodownload.el ends here
+;;; jabber-media-autodownload.el ends here

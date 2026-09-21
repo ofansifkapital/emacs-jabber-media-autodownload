@@ -39,7 +39,7 @@ same timestamps as your chat history, so nothing rots away.
 * Repository layout
 
 Following jabber.el's own layout: the package source lives in
-=lisp/emacs-jabber-media-autodownload.el= and the ERT test suite in
+=lisp/jabber-media-autodownload.el= and the ERT test suite in
 =tests/jabber-test-media-autodownload.el=.
 
 * Testing

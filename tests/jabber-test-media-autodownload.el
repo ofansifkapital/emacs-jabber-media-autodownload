@@ -13,10 +13,11 @@
 (require 'cl-lib)
 (require 'url-parse)
 (require 'jabber-db)
-;; The file name (emacs-jabber-*) differs from the feature symbol
-;; (jabber-*), matching the repo convention; load it by path relative
-;; to this test file, then the standard require succeeds.
-(load (expand-file-name "../lisp/emacs-jabber-media-autodownload.el"
+;; The package file lives in ../lisp/ and provides the feature
+;; jabber-media-autodownload; a plain require works via load-path
+;; (the Makefile adds lisp/), and this explicit load keeps the test
+;; runnable from any directory.
+(load (expand-file-name "../lisp/jabber-media-autodownload.el"
                         (file-name-directory load-file-name)))
 (require 'jabber-media-autodownload)
 

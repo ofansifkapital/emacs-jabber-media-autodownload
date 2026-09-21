@@ -15,7 +15,7 @@ compile:
 	  -f batch-byte-compile lisp/*.el
 
 checkdoc:
-	$(EMACS) $(EMACS_OPTS) --eval "(checkdoc-file \"lisp/emacs-jabber-media-autodownload.el\")"
+	$(EMACS) $(EMACS_OPTS) --eval "(checkdoc-file \"lisp/jabber-media-autodownload.el\")"
 
 clean:
 	rm -f lisp/*.elc tests/*.elc
