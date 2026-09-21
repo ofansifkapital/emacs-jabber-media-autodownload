@@ -65,8 +65,11 @@
 (require 'url-parse)
 
 (defconst jabber-media-autodownload--aesgcm-url-re
-  "aesgcm://[^ \t\n<>\"#]+#\\(?:[[:xdigit:]]\\{88\\}\\|[[:xdigit:]]\\{96\\}\\)\\'"
-  "Regexp matching aesgcm:// URLs with 88 or 96-hex-char fragment.")
+  "aesgcm://[^ \t\n<>\"#]+#\\(?:[[:xdigit:]]\\{88\\}\\|[[:xdigit:]]\\{96\\}\\)\\b"
+  "Regexp matching aesgcm:// URLs with 88 or 96-hex-char fragment.
+Kept in sync with jabber.el's `jabber-chat--aesgcm-url-re' (the
+word boundary, not end-of-string: attachment URLs usually appear
+in the middle of a message body).")
 
 (defvar jabber-chat--aesgcm-url-re)     ; jabber-chat.el, when loaded
 (defvar jabber-db-path)                 ; jabber-db.el

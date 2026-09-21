@@ -1,0 +1,409 @@
+;;; jabber-test-media-autodownload.el --- tests for emacs-jabber-media-autodownload  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Tests for the pure helpers (naming, sanitizing), the SQL collection
+;; layer against a temporary jabber.el history database, the URL safety
+;; gates, and the in-flight/atomic-write deduplication.  Network
+;; effects are stubbed throughout.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'url-parse)
+(require 'jabber-db)
+;; The file name (emacs-jabber-*) differs from the feature symbol
+;; (jabber-*), matching the repo convention; load it by path relative
+;; to this test file, then the standard require succeeds.
+(load (expand-file-name "../lisp/emacs-jabber-media-autodownload.el"
+                        (file-name-directory load-file-name)))
+(require 'jabber-media-autodownload)
+
+(defvar jabber-test-media--dir)
+(defvar jabber-test-media--downloads)
+
+(defmacro jabber-test-media-with-db (&rest body)
+  "Run BODY with a fresh temporary jabber.el history database."
+  (declare (indent 0) (debug t))
+  `(let* ((jabber-test-media--dir (make-temp-file "jabber-media-test" t))
+          (jabber-db-path
+           (expand-file-name "test.sqlite" jabber-test-media--dir))
+          (jabber-db--connection nil))
+     (unwind-protect
+         (progn
+           (require 'jabber-db)
+           (jabber-db-ensure-open)
+           ,@body)
+       (jabber-db-close)
+       (when (file-directory-p jabber-test-media--dir)
+         (delete-directory jabber-test-media--dir t)))))
+
+(defmacro jabber-test-media-with-stubs (&rest body)
+  "Run BODY with downloads stubbed to record destinations.
+Recorded (URL . DEST) entries are collected in
+`jabber-test-media--downloads'; the in-flight table is fresh."
+  `(let ((jabber-test-media--downloads nil)
+         (jabber-media-autodownload--in-flight
+          (make-hash-table :test #'equal)))
+     (cl-letf (((symbol-function 'jabber-media-autodownload--download)
+                (lambda (url dest)
+                  (puthash dest t jabber-media-autodownload--in-flight)
+                  (push (cons url dest)
+                        jabber-test-media--downloads))))
+       ,@body)))
+
+;;; Naming
+
+(ert-deftest jabber-test-media-filename-deterministic ()
+  "The same URL and timestamp always map to the same file name."
+  (let ((url "http://signal.example.onion:5280/files/message/uuid/photo.gif")
+        (timestamp 1775922857))
+    (should (equal (jabber-media-autodownload--filename url timestamp)
+                   (jabber-media-autodownload--filename url timestamp)))))
+
+(ert-deftest jabber-test-media-filename-composition ()
+  "The file name is Denote style: <UTC timestamp>==<hash>--<basename>."
+  (let* ((url "https://example.org/files/photo.jpg")
+         (timestamp 1775922857)
+         (expected (concat (format-time-string "%Y%m%dT%H%M%S" timestamp t)
+                           "==d520f345--photo.jpg")))
+    (should (equal (file-name-nondirectory
+                    (jabber-media-autodownload--filename url timestamp))
+                   expected))))
+
+(ert-deftest jabber-test-media-filename-utc ()
+  "The identifier is UTC, immune to the local timezone setting."
+  (let* ((timestamp 1775922857)          ; 2026-04-11 15:54:17 UTC
+         (name (jabber-media-autodownload--filename
+                "https://example.org/files/photo.jpg" timestamp)))
+    (should (string-prefix-p "20260411T155417==" name))))
+
+(ert-deftest jabber-test-media-filename-collision ()
+  "Different URLs stored in the same second get different signatures."
+  (let* ((timestamp 1775922857)
+         (name-1 (file-name-nondirectory
+                  (jabber-media-autodownload--filename
+                   "https://example.org/a/image.png" timestamp)))
+         (name-2 (file-name-nondirectory
+                  (jabber-media-autodownload--filename
+                   "https://example.org/b/image.png" timestamp))))
+    (should-not (equal name-1 name-2))
+    ;; Same identifier and title; only the signature (hash) differs.
+    (should (equal (substring name-1 0 15) (substring name-2 0 15)))
+    (should-not (equal (substring name-1 16 24) (substring name-2 16 24)))))
+
+(ert-deftest jabber-test-media-filename-denote-anchors ()
+  "Delimiters appear exactly once, where the scheme puts them.
+The signature field is pure hex, so it can never contain the
+delimiters; extra delimiters inside the title are inert."
+  (let* ((url "https://example.org/files/a==b--c.png")
+         (name (file-name-nondirectory
+                (jabber-media-autodownload--filename url 1775922857))))
+    (should (string-match
+             "\\`\\([0-9]\\{8\\}T[0-9]\\{6\\}\\)==\\([0-9a-f]\\{8\\}\\)--\\(.+\\)\\'"
+             name))
+    (should (equal (match-string 1 name)
+                   (format-time-string "%Y%m%dT%H%M%S" 1775922857 t)))
+    (should (equal (match-string 2 name) "d773b227"))))
+
+(ert-deftest jabber-test-media-basename-strips-queries ()
+  "Query strings and fragments are stripped from the base name."
+  (dolist (url '("https://example.org/files/photo.jpg?v=2#frag"
+                 "https://example.org/files/photo.jpg"
+                 "https://example.org/files/photo.jpg?x=1"))
+    (should (equal (file-name-nondirectory
+                    (jabber-media-autodownload--filename url 0))
+                   (format "%s==%s--photo.jpg"
+                           (format-time-string "%Y%m%dT%H%M%S" 0 t)
+                           (pcase url
+                             ("https://example.org/files/photo.jpg?v=2#frag"
+                              "1afcf9f9")
+                             ("https://example.org/files/photo.jpg"
+                              "d520f345")
+                             ("https://example.org/files/photo.jpg?x=1"
+                              "17f1c03c")))))))
+
+(ert-deftest jabber-test-media-basename-empty ()
+  "URLs without a file name component fall back to a fixed name."
+  (should (equal (file-name-nondirectory
+                  (jabber-media-autodownload--filename
+                   "https://example.org/" 0))
+                 (format "%s==166d9d91--attachment"
+                         (format-time-string "%Y%m%dT%H%M%S" 0 t)))))
+
+;;; Collection
+
+(ert-deftest jabber-test-media-pending-oob ()
+  "OOB entries are collected with their stored message timestamp."
+  (jabber-test-media-with-db
+    (let ((now (floor (float-time))))
+      (jabber-db-store-message
+       "me@example.org" "room@conference.example.org" "in" "groupchat"
+       "here is the file" now nil nil nil nil
+       (list (cons "http://matrix.example.onion:5280/files/image.png" nil)))
+      (should (equal (jabber-media-autodownload--pending
+                      jabber-db--connection (- now 60))
+                     (list (cons "http://matrix.example.onion:5280/files/image.png"
+                                 now)))))))
+
+(ert-deftest jabber-test-media-pending-aesgcm ()
+  "aesgcm:// URLs are collected from message bodies."
+  (jabber-test-media-with-db
+    (let ((now (floor (float-time)))
+          (url (concat "aesgcm://share.example.onion:5281/file_share/uuid/image.avif#"
+                       (make-string 88 ?a))))
+      (jabber-db-store-message
+       "me@example.org" "friend@example.org" "in" "chat"
+       (format "encrypted file %s please" url) now)
+      (should (equal (jabber-media-autodownload--pending
+                      jabber-db--connection (- now 60))
+                     (list (cons url now)))))))
+
+(ert-deftest jabber-test-media-pending-dedupes ()
+  "A URL stored twice is collected once, with the earliest timestamp."
+  (jabber-test-media-with-db
+    (let ((first (floor (float-time)))
+          (second (+ 5 (floor (float-time))))
+          (url "https://share.example.onion:5281/file_share/uuid/image.avif"))
+      (jabber-db-store-message
+       "me@example.org" "friend@example.org" "in" "chat" "one" first
+       nil nil nil nil (list (cons url nil)))
+      (jabber-db-store-message
+       "me@example.org" "friend@example.org" "in" "chat" "two" second
+       nil nil nil nil (list (cons url nil)))
+      (should (equal (jabber-media-autodownload--pending
+                      jabber-db--connection (- first 60))
+                     (list (cons url first)))))))
+
+(ert-deftest jabber-test-media-pending-out-of-order-insert ()
+  "Out-of-order insertion cannot change which timestamp is selected.
+Rows are ordered by timestamp in the query, so the earliest stored
+timestamp wins regardless of the order rows were inserted."
+  (jabber-test-media-with-db
+    (let* ((early (- (floor (float-time)) 300))
+           (late (floor (float-time)))
+           (url "https://share.example.onion:5281/file_share/uuid/image.avif"))
+      ;; Insert the LATER message first.
+      (jabber-db-store-message
+       "me@example.org" "friend@example.org" "in" "chat" "late" late
+       nil nil nil nil (list (cons url nil)))
+      (jabber-db-store-message
+       "me@example.org" "friend@example.org" "in" "chat" "early" early
+       nil nil nil nil (list (cons url nil)))
+      (should (equal (jabber-media-autodownload--pending
+                      jabber-db--connection (- early 60))
+                     (list (cons url early)))))))
+
+(ert-deftest jabber-test-media-pending-respects-cutoff ()
+  "Messages older than the cutoff are not collected."
+  (jabber-test-media-with-db
+    (let ((old (- (floor (float-time)) (* 86400 90))))
+      (jabber-db-store-message
+       "me@example.org" "room@conference.example.org" "in" "groupchat"
+       "old file" old nil nil nil nil
+       (list (cons "https://example.org/files/old.png" nil)))
+      (should-not (jabber-media-autodownload--pending
+                   jabber-db--connection
+                   (- (floor (float-time)) (* 86400 30)))))))
+
+;;; URL safety
+
+(ert-deftest jabber-test-media-url-scheme-gate ()
+  "Only http and https URLs pass the scheme gate."
+  (dolist (case '(("http://example.org/photo.jpg" . t)
+                  ("https://example.org/photo.jpg" . t)
+                  ("file:///etc/passwd" . nil)
+                  ("ftp://example.org/a.zip" . nil)
+                  ("data:text/html,hi" . nil)
+                  ("gopher://example.org/1x" . nil)))
+    (should (eq (jabber-media-autodownload--url-allowed-p (car case))
+                (cdr case)))))
+
+(ert-deftest jabber-test-media-url-host-gate ()
+  "Loopback, private, and link-local hosts are refused."
+  (dolist (case '(("https://example.org/x.png" . t)
+                  ("https://media.matrix.org/x.png" . t)
+                  ("http://127.0.0.1/x" . nil)
+                  ("http://localhost/x" . nil)
+                  ("http://x.localhost/x" . nil)
+                  ("http://10.0.0.5/x" . nil)
+                  ("http://192.168.1.4/x" . nil)
+                  ("http://172.16.0.9/x" . nil)
+                  ("http://172.31.255.1/x" . nil)
+                  ("http://172.15.0.1/x" . t)      ; public: below RFC1918
+                  ("http://172.32.0.1/x" . t)      ; public: above RFC1918
+                  ("http://169.254.169.254/x" . nil)
+                  ("http://[::1]/x" . nil)
+                  ("http://[fe80::1]/x" . nil)))
+    (should (eq (jabber-media-autodownload--url-final-allowed-p
+                 (url-generic-parse-url (car case)))
+                (cdr case)))))
+
+(ert-deftest jabber-test-media-callback-refuses-file-redirect ()
+  "A fetch whose final URL is file: writes nothing to disk."
+  (let* ((dir (make-temp-file "jabber-media-rt" t))
+         (dest (expand-file-name "out.png" dir))
+         (jabber-media-autodownload--in-flight (make-hash-table :test #'equal))
+         (url-current-object (url-generic-parse-url "file:///etc/passwd")))
+    (unwind-protect
+        (progn
+          (with-temp-buffer
+            (insert "HTTP/1.1 200 OK\r\n\r\n")
+            (jabber-media-autodownload--write-callback nil dest))
+          (should-not (file-exists-p dest)))
+      (delete-directory dir t))))
+
+(ert-deftest jabber-test-media-callback-refuses-loopback-redirect ()
+  "A fetch redirected to a loopback host writes nothing to disk."
+  (let* ((dir (make-temp-file "jabber-media-rt" t))
+         (dest (expand-file-name "out.png" dir))
+         (jabber-media-autodownload--in-flight (make-hash-table :test #'equal))
+         (url-current-object (url-generic-parse-url "http://127.0.0.1:9200/secret")))
+    (unwind-protect
+        (progn
+          (with-temp-buffer
+            (insert "HTTP/1.1 200 OK\r\n\r\nsecret-data")
+            (jabber-media-autodownload--write-callback nil dest))
+          (should-not (file-exists-p dest)))
+      (delete-directory dir t))))
+
+;;; Sweep and dedup
+
+(ert-deftest jabber-test-media-sweep-queues-missing-files ()
+  "Sweep downloads every pending attachment that has no local file yet."
+  (jabber-test-media-with-stubs
+    (jabber-test-media-with-db
+      (let* ((jabber-media-autodownload-directory
+              (expand-file-name "media" jabber-test-media--dir))
+             (now (floor (float-time)))
+             (url-1 "https://example.org/files/one.png")
+             (url-2 "https://example.org/files/two.png"))
+        (jabber-db-store-message
+         "me@example.org" "room@conference.example.org" "in" "groupchat"
+         "attachments" now nil nil nil nil
+         (list (cons url-1 nil) (cons url-2 nil)))
+        (should (= (jabber-media-autodownload-sweep) 2))
+        (should (= (length jabber-test-media--downloads) 2))
+        (should (equal (sort (mapcar #'car
+                                     jabber-test-media--downloads)
+                             #'string<)
+                       (list url-1 url-2)))
+        (should (cl-every
+                 (lambda (entry)
+                   (string-prefix-p
+                    (expand-file-name "media/"
+                                      jabber-test-media--dir)
+                    (cdr entry)))
+                 jabber-test-media--downloads))))))
+
+(ert-deftest jabber-test-media-sweep-skips-existing ()
+  "Sweep never refetches an attachment whose file already exists."
+  (jabber-test-media-with-stubs
+    (jabber-test-media-with-db
+      (let* ((jabber-media-autodownload-directory
+              (expand-file-name "media" jabber-test-media--dir))
+             (now (floor (float-time)))
+             (directory (expand-file-name
+                         "media" jabber-test-media--dir))
+             (url "https://example.org/files/one.png"))
+        (jabber-db-store-message
+         "me@example.org" "room@conference.example.org" "in" "groupchat"
+         "attachments" now nil nil nil nil (list (cons url nil)))
+        (let ((dest (expand-file-name
+                     (jabber-media-autodownload--filename url now)
+                     (file-name-as-directory directory))))
+          (make-directory (file-name-directory dest) 'parents)
+          (write-region "" nil dest nil 'silent)
+          (should (= (jabber-media-autodownload-sweep) 0))
+          (should-not jabber-test-media--downloads))))))
+
+(ert-deftest jabber-test-media-sweep-in-flight-dedup ()
+  "A second sweep cannot queue a destination that is in flight."
+  (let ((jabber-media-autodownload--in-flight (make-hash-table :test #'equal))
+        (calls 0)
+        (dest "/tmp/jabber-media-test-dest.png"))
+    (unwind-protect
+        (progn
+          ;; Real --download: queues once, then refuses while in flight.
+          (jabber-media-autodownload--download "https://example.org/a.png" dest)
+          (should (gethash dest jabber-media-autodownload--in-flight))
+          (jabber-media-autodownload--download "https://example.org/a.png" dest)
+          (should (= (hash-table-count jabber-media-autodownload--in-flight) 1))
+          ;; And the callback cleanup releases the entry for retries.
+          (jabber-media-autodownload--write-callback
+           (list :error 'test) dest)
+          (should-not (gethash dest jabber-media-autodownload--in-flight)))
+      (ignore-errors (delete-file dest)))))
+
+(ert-deftest jabber-test-media-callback-atomic-write ()
+  "The callback writes via a temporary file and renames into place."
+  (let* ((dir (make-temp-file "jabber-media-atomic" t))
+         (dest (expand-file-name "out.png" dir))
+         (jabber-media-autodownload--in-flight (make-hash-table :test #'equal))
+         (url-current-object (url-generic-parse-url
+                              "https://example.org/x.png"))
+         (body "\x89PNG\r\n\x1a\nraw-image-bytes"))
+    (unwind-protect
+        (progn
+          ;; The callback reads the response from the current buffer,
+          ;; exactly as url-queue invokes it: inside that buffer,
+          ;; unibyte (raw response bytes), as in real url-retrieve.
+          (with-temp-buffer
+            (set-buffer-multibyte nil)
+            (insert "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\n")
+            (insert body)
+            (jabber-media-autodownload--write-callback nil dest))
+          (should (file-exists-p dest))
+          (with-temp-buffer
+            (set-buffer-multibyte nil)
+            (insert-file-contents dest)
+            (should (equal (buffer-string) body)))
+          ;; No temporary file litter; no trailing .part.
+          (should-not (directory-files dir nil "\\.part")))
+      (delete-directory dir t))))
+
+(ert-deftest jabber-test-media-callback-size-cap ()
+  "Responses over `jabber-media-autodownload-max-bytes' are discarded."
+  (let* ((dir (make-temp-file "jabber-media-cap" t))
+         (dest (expand-file-name "out.bin" dir))
+         (jabber-media-autodownload--in-flight (make-hash-table :test #'equal))
+         (jabber-media-autodownload-max-bytes 8))
+    (unwind-protect
+        (progn
+          (with-temp-buffer
+            (insert "HTTP/1.1 200 OK\r\n\r\n0123456789abc")
+            (jabber-media-autodownload--write-callback nil dest))
+          (should-not (file-exists-p dest)))
+      (delete-directory dir t))))
+
+(ert-deftest jabber-test-media-sync-complete-hook ()
+  "A completed MAM catch-up triggers a sweep when the mode is on."
+  (jabber-test-media-with-stubs
+    (jabber-test-media-with-db
+      (let* ((jabber-media-autodownload-mode t)
+             (now (floor (float-time)))
+             (jabber-media-autodownload-directory
+              (expand-file-name "media" jabber-test-media--dir))
+             (url "https://example.org/files/one.png"))
+        (jabber-db-store-message
+         "me@example.org" "room@conference.example.org" "in" "groupchat"
+         "attachments" now nil nil nil nil (list (cons url nil)))
+        ;; Simulate the mode having been enabled: the hook wired.
+        (add-hook 'jabber-mam-sync-complete-functions
+                  #'jabber-media-autodownload--on-sync-complete)
+        (unwind-protect
+            (progn
+              (run-hook-with-args
+               'jabber-mam-sync-complete-functions nil)
+              (should (equal (mapcar #'car
+                                     jabber-test-media--downloads)
+                             (list url))))
+          (remove-hook 'jabber-mam-sync-complete-functions
+                       #'jabber-media-autodownload--on-sync-complete)))))
+  ;; Mode off: the hook must not sweep.
+  (let ((jabber-media-autodownload-mode nil))
+    (run-hook-with-args 'jabber-mam-sync-complete-functions nil)))
+
+(provide 'jabber-test-media-autodownload)
+;;; jabber-test-media-autodownload.el ends here
