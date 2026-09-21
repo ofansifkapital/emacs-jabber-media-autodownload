@@ -341,12 +341,29 @@ Existing files and downloads already in flight are never touched."
 
 ;;; Sweeping
 
+(defun jabber-media-autodownload--existing-signatures (directory)
+  "Return a hash set of URL signatures already saved in DIRECTORY.
+A signature is the 8-hex-character field of a saved file's name;
+checking it instead of the full file name keeps deduplication
+stable when a stored timestamp is later corrected by MAM
+reconciliation or when the naming scheme changes."
+  (let ((sigs (make-hash-table :test #'equal)))
+    (dolist (file (directory-files directory nil
+                                   "\\`[0-9]\\{8\\}T[0-9]\\{6\\}==[0-9a-f]\\{8\\}--"))
+      (when (string-match
+              "\\`[0-9]\\{8\\}T[0-9]\\{6\\}==\\([0-9a-f]\\{8\\}\\)--" file)
+        (puthash (match-string 1 file) t sigs)))
+    sigs))
+
 ;;;###autoload
 (defun jabber-media-autodownload-sweep ()
   "Save media attachments received within the sweep window.
 Collects attachments stored in the last
 `jabber-media-autodownload-window' days and downloads the ones
-whose deterministic destination file does not exist yet."
+whose URL signature is not present in the download directory yet:
+an attachment is skipped when a file with the same signature
+exists under any timestamp, so filename drift (timestamp
+corrections, naming changes) never causes refetches or duplicates."
   (interactive)
   (unless (and (fboundp 'jabber-db-ensure-open)
                (boundp 'jabber-db-path) (stringp jabber-db-path)
@@ -362,16 +379,19 @@ whose deterministic destination file does not exist yet."
                (jabber-db-ensure-open)))
          (queued 0))
     (make-directory directory 'parents)
-    (dolist (entry (jabber-media-autodownload--pending db cutoff))
-      (let* ((url (car entry))
-             (dest (expand-file-name
-                    (jabber-media-autodownload--filename
-                     url (cdr entry))
-                    directory)))
-        (unless (or (file-exists-p dest)
-                    (gethash dest jabber-media-autodownload--in-flight))
-          (cl-incf queued)
-          (jabber-media-autodownload--download url dest))))
+    (let ((saved (jabber-media-autodownload--existing-signatures directory)))
+      (dolist (entry (jabber-media-autodownload--pending db cutoff))
+        (let* ((url (car entry))
+               (signature (substring (secure-hash 'sha1 url) 0 8))
+               (dest (expand-file-name
+                      (jabber-media-autodownload--filename
+                       url (cdr entry))
+                      directory)))
+          (unless (or (file-exists-p dest)
+                      (gethash dest jabber-media-autodownload--in-flight)
+                      (gethash signature saved))
+            (cl-incf queued)
+            (jabber-media-autodownload--download url dest)))))
     (if (zerop queued)
         (message "jabber-media-autodownload: nothing to download")
       (message "jabber-media-autodownload: queued %d download(s)" queued))

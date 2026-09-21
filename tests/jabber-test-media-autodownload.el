@@ -43,12 +43,16 @@
 (defmacro jabber-test-media-with-stubs (&rest body)
   "Run BODY with downloads stubbed to record destinations.
 Recorded (URL . DEST) entries are collected in
-`jabber-test-media--downloads'; the in-flight table is fresh."
+`jabber-test-media--downloads'; the stub also writes the
+destination file, mirroring what the real download completes with,
+and the in-flight table is fresh."
   `(let ((jabber-test-media--downloads nil)
          (jabber-media-autodownload--in-flight
           (make-hash-table :test #'equal)))
      (cl-letf (((symbol-function 'jabber-media-autodownload--download)
                 (lambda (url dest)
+                  (make-directory (file-name-directory dest) 'parents)
+                  (write-region "stub" nil dest nil 'silent)
                   (puthash dest t jabber-media-autodownload--in-flight)
                   (push (cons url dest)
                         jabber-test-media--downloads))))
@@ -318,6 +322,44 @@ timestamp wins regardless of the order rows were inserted."
           (write-region "" nil dest nil 'silent)
           (should (= (jabber-media-autodownload-sweep) 0))
           (should-not jabber-test-media--downloads))))))
+
+(ert-deftest jabber-test-media-sweep-skips-corrected-timestamp ()
+  "Sweep deduplicates by URL signature, not by full file name.
+When MAM reconciliation corrects a stored timestamp after the
+attachment was already saved, the same URL must not be refetched
+under a new name."
+  (jabber-test-media-with-stubs
+    (jabber-test-media-with-db
+      (let* ((jabber-media-autodownload-directory
+              (expand-file-name "media" jabber-test-media--dir))
+             (now (floor (float-time)))
+             (directory (file-name-as-directory
+                         (expand-file-name
+                          "media" jabber-test-media--dir)))
+             (url "https://example.org/files/one.png"))
+        (jabber-db-store-message
+         "me@example.org" "friend@example.org" "in" "chat"
+         "attachments" now nil nil nil nil (list (cons url nil)))
+        ;; First sweep saves it under the stored timestamp.
+        (should (= (jabber-media-autodownload-sweep) 1))
+        (should (= (length jabber-test-media--downloads) 1))
+        ;; MAM reconciliation corrects the timestamp (+93s), as
+        ;; jabber-db--update-duplicate-ids does.
+        (let ((corrected (+ now 93)))
+          (sqlite-select jabber-db--connection
+                         (concat "UPDATE message SET timestamp = ? "
+                                 "WHERE account = ? AND peer = ?")
+                         (list corrected "me@example.org"
+                               "friend@example.org"))
+          ;; Second sweep must NOT refetch: the signature already exists.
+          (should (= (jabber-media-autodownload-sweep) 0))
+          (should (= (length jabber-test-media--downloads) 1))
+          ;; And no second file appeared under the corrected timestamp.
+          (should (= (length (directory-files
+                              (expand-file-name "media"
+                                                jabber-test-media--dir)
+                              nil "\\.png\\'"))
+                     1)))))))
 
 (ert-deftest jabber-test-media-sweep-in-flight-dedup ()
   "A second sweep cannot queue a destination that is in flight."
