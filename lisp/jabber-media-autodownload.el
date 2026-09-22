@@ -113,6 +113,18 @@ files that already exist.  nil disables the periodic sweep."
                  (const :tag "Off" nil))
   :group 'jabber)
 
+(defcustom jabber-media-autodownload-trusted-hosts nil
+  "Hosts whose body URLs are harvested as attachments.
+Gateway loops (e.g. a Signal message you sent arriving back
+through slidgnal) and some storage paths record the attachment
+URL only in the message body, without OOB metadata.  When a
+message body contains an http(s) URL whose host matches one of
+these entries (a domain suffix, so \"example.onion\" matches
+\"signal.example.onion\"), it is collected like an OOB
+attachment.  Keep this list narrow: only hosts you control."
+  :type '(repeat (string :tag "Host suffix"))
+  :group 'jabber)
+
 ;;; Pure helpers
 
 (defun jabber-media-autodownload--url-basename (url)
@@ -144,6 +156,40 @@ refetched or overwritten."
            (stringp jabber-chat--aesgcm-url-re))
       jabber-chat--aesgcm-url-re
     jabber-media-autodownload--aesgcm-url-re))
+
+(defun jabber-media-autodownload--host-trusted-p (host)
+  "Return non-nil when HOST matches a trusted host suffix.
+See `jabber-media-autodownload-trusted-hosts'."
+  (and (stringp host)
+       (cl-some (lambda (suffix)
+                  (and (string-suffix-p suffix host)
+                       (or (string-empty-p (substring host
+                                                      0 (- (length host)
+                                                           (length suffix))))
+                           (eq (aref host (- (length host) (length suffix) 1))
+                               ?.))))
+                jabber-media-autodownload-trusted-hosts)))
+
+(defconst jabber-media-autodownload--body-url-re
+  "https?://[^ \t\n<>\"#]+"
+  "Regexp for http(s) URLs in message bodies.")
+
+(defun jabber-media-autodownload--body-urls (body)
+  "Return trusted http(s) URLs found in BODY, in order."
+  (let (urls)
+    (when body
+      (let ((pos 0))
+        (while (string-match jabber-media-autodownload--body-url-re body pos)
+          ;; Capture the match bounds immediately: url-generic-parse-url
+          ;; and the host checks below run their own regexp matches,
+          ;; which clobber the global match data.
+          (let* ((end (match-end 0))
+                 (url (match-string-no-properties 0 body))
+                 (host (url-host (url-generic-parse-url url))))
+            (when (jabber-media-autodownload--host-trusted-p host)
+              (cl-pushnew url urls :test #'equal))
+            (setq pos end))))
+      (nreverse urls))))
 
 ;;; Attachment collection
 
@@ -183,6 +229,21 @@ WHERE body LIKE '%aesgcm://%' AND timestamp >= ? ORDER BY timestamp"
               (puthash url t seen)
               (push (cons url timestamp) result)))
           (setq pos (match-end 0)))))
+    ;; Gateway loops and some storage paths (e.g. carbon copies) record
+    ;; the attachment URL only in the body, without OOB metadata; harvest
+    ;; body URLs on trusted hosts.
+    (when jabber-media-autodownload-trusted-hosts
+      (dolist (row (sqlite-select
+                    db
+                    "SELECT body, timestamp FROM message \
+WHERE (body LIKE '%http://%' OR body LIKE '%https://%') \
+AND timestamp >= ? ORDER BY timestamp"
+                    (list cutoff)))
+        (let ((timestamp (nth 1 row)))
+          (dolist (url (jabber-media-autodownload--body-urls (nth 0 row)))
+            (when (not (gethash url seen))
+              (puthash url t seen)
+              (push (cons url timestamp) result))))))
     (nreverse result)))
 
 ;;; Downloading

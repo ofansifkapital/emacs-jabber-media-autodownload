@@ -212,6 +212,55 @@ timestamp wins regardless of the order rows were inserted."
                    jabber-db--connection
                    (- (floor (float-time)) (* 86400 30)))))))
 
+;;; Body harvesting (trusted hosts)
+
+(ert-deftest jabber-test-media-host-trusted-p ()
+  "Trusted host matching is by domain suffix on a dot boundary."
+  (let ((jabber-media-autodownload-trusted-hosts '("example.onion")))
+    (should (jabber-media-autodownload--host-trusted-p
+             "example.onion"))                       ; the host itself
+    (should (jabber-media-autodownload--host-trusted-p
+             "signal.example.onion"))                ; a subdomain
+    (should-not (jabber-media-autodownload--host-trusted-p
+                 "notexample.onion"))                ; suffix, not domain
+    (should-not (jabber-media-autodownload--host-trusted-p
+                 "example.onion.evil.example"))))
+
+(ert-deftest jabber-test-media-body-urls ()
+  "Body harvesting extracts only trusted-host URLs."
+  (let ((jabber-media-autodownload-trusted-hosts '("example.onion")))
+    (should (equal (jabber-media-autodownload--body-urls
+                    "look: http://signal.example.onion:5280/files/a/b/c.jpg end")
+                   '("http://signal.example.onion:5280/files/a/b/c.jpg")))
+    (should-not (jabber-media-autodownload--body-urls
+                 "untrusted: https://example.org/files/photo.jpg"))
+    (should (equal (jabber-media-autodownload--body-urls
+                    "two: http://share.example.onion:5281/f/a.png and
+http://signal.example.onion:5280/files/m/d.jpg")
+                   '("http://share.example.onion:5281/f/a.png"
+                     "http://signal.example.onion:5280/files/m/d.jpg")))
+    (should-not (jabber-media-autodownload--body-urls nil))))
+
+(ert-deftest jabber-test-media-pending-body-harvest ()
+  "Body URLs on trusted hosts are collected without OOB metadata.
+This covers gateway-looped sends and carbon-path storage, which
+record the URL only in the body."
+  (jabber-test-media-with-db
+    (let ((jabber-media-autodownload-trusted-hosts '("example.onion"))
+          (now (floor (float-time)))
+          (url "http://signal.example.onion:5280/files/message/4ac0/99ec/81b7d7e7.jpg"))
+      ;; Carbon-path store: body only, no oob entries.
+      (jabber-db-store-message
+       "me@example.org" "contact@signal.example.onion" "out" "chat"
+       url now)
+      ;; Untrusted body URL is ignored.
+      (jabber-db-store-message
+       "me@example.org" "friend@example.org" "in" "chat"
+       "see https://example.org/files/other.jpg" (+ now 5))
+      (should (equal (jabber-media-autodownload--pending
+                      jabber-db--connection (- now 60))
+                     (list (cons url now)))))))
+
 ;;; URL safety
 
 (ert-deftest jabber-test-media-url-scheme-gate ()
