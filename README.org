@@ -42,6 +42,23 @@ Following jabber.el's own layout: the package source lives in
 =lisp/jabber-media-autodownload.el= and the ERT test suite in
 =tests/jabber-test-media-autodownload.el=.
 
+* Configuration
+
+Beyond the mode toggle, two settings matter:
+
+- ~jabber-media-autodownload-directory~ — where files land
+  (default =~/.config/emacs/jabber/media/=).
+
+- ~jabber-media-autodownload-trusted-hosts~ — a list of host
+  suffixes whose body URLs are harvested as attachments.  Gateway
+  loops (a Signal message you sent, arriving back through slidgnal)
+  and carbon-copied messages record the attachment URL only in the
+  message body, not in OOB metadata; with your server's domain in
+  this list (e.g. ~"hlxjg2iav22fz5x7g6ozgl3e2p5v6gekdsdy3nzd5aujd4dadtxwcpid.onion"~,
+  which matches its signal./share./matrix. media subdomains), such
+  URLs are collected too.  Keep the list narrow: only hosts you
+  control.  nil (default) disables body harvesting.
+
 * Testing
 
 #+begin_src sh
