@@ -1,4 +1,4 @@
-;;; jabber-test-media-autodownload.el --- tests for emacs-jabber-media-autodownload  -*- lexical-binding: t; -*-
+;;; jabber-test-media-autodownload.el --- tests for emacs-jabber-media-autodownload  -*- coding: utf-8; lexical-binding: t; -*-
 
 ;;; Commentary:
 
@@ -136,6 +136,117 @@ delimiters; extra delimiters inside the title are inert."
                    "https://example.org/" 0))
                  (format "%s==166d9d91--attachment"
                          (format-time-string "%Y%m%dT%H%M%S" 0 t)))))
+
+;;; Long file names
+
+(defconst jabber-test-media-long-title
+  "Screenshot%202026-12-01%20at%2010-20-37%20Quasi-polynomial%20quantum%20algorithms%20for%20integral%20lattices%20and%20module%20lattices%20of%20small%20rank%20over%20power-of-two%20cyclotomic%20rings%20-%20Google%20Search.avif"
+  "The title of a real attachment whose name overflowed NAME_MAX.
+It is 225 bytes: the destination name came to 252 bytes, but the
+temporary name (destination + \".part\" + six random characters)
+to 263, so `make-temp-file' failed and the download was retried
+on every sweep.")
+
+(defconst jabber-test-media-long-url
+  (concat "https://example.org/" jabber-test-media-long-title))
+
+(defun jabber-test-media--title-of (name)
+  "Return the title part of the file NAME `--filename' produced."
+  (substring name (+ 2 (string-match "--" name))))
+
+(defun jabber-test-media--prefix-length (url)
+  "Return the byte length of the timestamp==signature-- prefix for URL."
+  (+ 2 (string-match "--" (jabber-media-autodownload--filename url 0))))
+
+(defun jabber-test-media--title-budget (url)
+  "Return the byte budget the title of URL gets under the limit."
+  (- jabber-media-autodownload-max-file-name-length
+     (jabber-test-media--prefix-length url)
+     jabber-media-autodownload--temp-name-overhead))
+
+(ert-deftest jabber-test-media-filename-long-title-cut ()
+  "An over-long title is cut from its end; anchors and extension stay."
+  (let* ((name (jabber-media-autodownload--filename jabber-test-media-long-url 0))
+         (title (jabber-test-media--title-of name))
+         (stem (file-name-sans-extension jabber-test-media-long-title)))
+    ;; The Denote anchors are untouched.
+    (should (string-match-p "\\`[0-9]\\{8\\}T[0-9]\\{6\\}==[0-9a-f]\\{8\\}--" name))
+    ;; The cut comes from the end of the stem and the extension survives.
+    (should (string-suffix-p ".avif" title))
+    (should (string-prefix-p (substring title 0 -5) stem))
+    ;; The cut landed inside "%20"; the incomplete escape is dropped.
+    (should (string-suffix-p "Google.avif" title))
+    (should (< (string-bytes title) (string-bytes jabber-test-media-long-title)))
+    ;; The final name and the temporary name both fit the limit.
+    (should (<= (string-bytes name)
+                jabber-media-autodownload-max-file-name-length))
+    (should (<= (+ (string-bytes name)
+                   jabber-media-autodownload--temp-name-overhead)
+                jabber-media-autodownload-max-file-name-length))))
+
+(ert-deftest jabber-test-media-filename-boundary ()
+  "A title that fits the budget exactly is kept whole; one byte more is cut."
+  (let* ((budget (jabber-test-media--title-budget "https://example.org/x.png"))
+         (fits (concat (make-string (- budget 4) ?a) ".png"))
+         (over (concat (make-string (- budget 3) ?a) ".png")))
+    (should (equal (jabber-test-media--title-of
+                    (jabber-media-autodownload--filename
+                     (concat "https://example.org/" fits) 0))
+                   fits))
+    (let ((title (jabber-test-media--title-of
+                  (jabber-media-autodownload--filename
+                   (concat "https://example.org/" over) 0))))
+      (should (= (string-bytes title) budget))
+      (should (string-suffix-p ".png" title)))))
+
+(ert-deftest jabber-test-media-filename-no-extension ()
+  "An over-long title without an extension is cut at the budget."
+  (let* ((budget (jabber-test-media--title-budget "https://example.org/x"))
+         (title (jabber-test-media--title-of
+                 (jabber-media-autodownload--filename
+                  (concat "https://example.org/" (make-string (+ budget 20) ?b))
+                  0))))
+    (should (= (string-bytes title) budget))))
+
+(ert-deftest jabber-test-media-filename-cut-is-byte-exact ()
+  "The cut counts bytes and never splits a multibyte character."
+  (let* ((url (concat "https://example.org/" (make-string 150 ?é) ".png"))
+         (budget (jabber-test-media--title-budget url))
+         (title (jabber-test-media--title-of
+                 (jabber-media-autodownload--filename url 0))))
+    (should (> (string-bytes (jabber-media-autodownload--url-basename url))
+               budget))
+    (should (<= (string-bytes title) budget))
+    ;; Within one character (two bytes) of the budget.
+    (should (> (string-bytes title) (- budget 2)))
+    (should (string-suffix-p ".png" title))
+    ;; Every kept stem character is intact: a split would leave a raw byte.
+    (should (cl-every (lambda (c) (eq c ?é)) (substring title 0 -4)))))
+
+(ert-deftest jabber-test-media-cut-title ()
+  "`--cut-title' is byte-exact and never splits a character."
+  (should (equal (jabber-media-autodownload--cut-title "abcdef" 10)
+                 "abcdef"))
+  (should (equal (jabber-media-autodownload--cut-title "abcdef" 6)
+                 "abcdef"))
+  (should (equal (jabber-media-autodownload--cut-title "abcdef" 3)
+                 "abc"))
+  (should (equal (jabber-media-autodownload--cut-title "abcdef" 0)
+                 ""))
+  ;; "é" is two bytes and "€" three, "😀" four.
+  (should (equal (jabber-media-autodownload--cut-title "xééé" 3) "xé"))
+  (should (equal (jabber-media-autodownload--cut-title "xééé" 2) "x"))
+  (should (equal (jabber-media-autodownload--cut-title "xééé" 1) "x"))
+  (should (equal (jabber-media-autodownload--cut-title "€😀" 3) "€"))
+  (should (equal (jabber-media-autodownload--cut-title "€😀" 4) "€"))
+  (should (equal (jabber-media-autodownload--cut-title "€😀" 7) "€😀"))
+  ;; An incomplete percent-escape at the cut is dropped.
+  (should (equal (jabber-media-autodownload--cut-title "Searc%20x" 6) "Searc"))
+  (should (equal (jabber-media-autodownload--cut-title "Searc%20x" 7) "Searc"))
+  ;; A complete escape at the cut is kept, as is an uncut title.
+  (should (equal (jabber-media-autodownload--cut-title "Searc%20x" 8) "Searc%20"))
+  (should (equal (jabber-media-autodownload--cut-title "100%" 4) "100%"))
+  (should (equal (jabber-media-autodownload--cut-title "100%" 3) "100")))
 
 ;;; Collection
 
@@ -453,6 +564,72 @@ under a new name."
             (should (equal (buffer-string) body)))
           ;; No temporary file litter; no trailing .part.
           (should-not (directory-files dir nil "\\.part")))
+      (delete-directory dir t))))
+
+(ert-deftest jabber-test-media-callback-writes-long-name ()
+  "The real over-long attachment is saved under a cut name.
+Reproduces the original failure: the destination name fitted
+NAME_MAX, the temporary name did not, so `make-temp-file' signalled
+from the process filter, nothing was written, and the sweep retried
+the download on every run."
+  (let* ((dir (make-temp-file "jabber-media-long" t))
+         (dest (expand-file-name
+                (jabber-media-autodownload--filename
+                 jabber-test-media-long-url 0)
+                dir))
+         (jabber-media-autodownload--in-flight (make-hash-table :test #'equal))
+         (url-current-object (url-generic-parse-url jabber-test-media-long-url))
+         (body "avif-bytes")
+         (warnings nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'display-warning)
+                   (lambda (&rest args) (push args warnings))))
+          (with-temp-buffer
+            (set-buffer-multibyte nil)
+            (insert "HTTP/1.1 200 OK\r\n\r\n" body)
+            (jabber-media-autodownload--write-callback nil dest))
+          (should (file-exists-p dest))
+          (with-temp-buffer
+            (insert-file-contents dest)
+            (should (equal (buffer-string) body)))
+          ;; The sweep's signature deduplication still sees the file.
+          (should (gethash (substring (secure-hash 'sha1 jabber-test-media-long-url)
+                                      0 8)
+                           (jabber-media-autodownload--existing-signatures dir)))
+          ;; No temporary or lock file litter: the temporary name is
+          ;; exactly NAME_MAX long here, so locking it would fail.
+          (should-not (directory-files dir nil "\\.\\(part\\|#\\)"))
+          (should-not warnings)
+          (should-not (gethash dest jabber-media-autodownload--in-flight)))
+      (delete-directory dir t))))
+
+(ert-deftest jabber-test-media-callback-reports-temp-file-errors ()
+  "A temporary name the file system rejects is reported, not signalled."
+  (let* ((dir (make-temp-file "jabber-media-tmp" t))
+         (dest (expand-file-name "out.png" dir))
+         (jabber-media-autodownload--in-flight (make-hash-table :test #'equal))
+         (url-current-object (url-generic-parse-url
+                              "https://example.org/x.png"))
+         (messages nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'make-temp-file)
+                   (lambda (&rest _)
+                     (signal 'file-error
+                             '("Creating file with prefix"
+                               "File name too long"))))
+                  ((symbol-function 'message)
+                   (lambda (format-string &rest args)
+                     (push (apply #'format format-string args) messages))))
+          (with-temp-buffer
+            (insert "HTTP/1.1 200 OK\r\n\r\nbody")
+            (jabber-media-autodownload--write-callback nil dest))
+          (should-not (file-exists-p dest))
+          (should-not (directory-files dir nil "\\.part"))
+          (should-not (gethash dest jabber-media-autodownload--in-flight))
+          (should (cl-some (lambda (m)
+                             (and (string-match-p "failed" m)
+                                  (string-match-p "File name too long" m)))
+                           messages)))
       (delete-directory dir t))))
 
 (ert-deftest jabber-test-media-callback-size-cap ()

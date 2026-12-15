@@ -29,7 +29,8 @@ same timestamps as your chat history, so nothing rots away.
   timestamp, a short hash of the URL, and the attachment's base name.
   The name is a pure function of (URL, timestamp), so re-sweeps never
   refetch or overwrite, and the download directory lists
-  chronologically.
+  chronologically.  A base name that would exceed the file system's
+  per-name limit is cut from its end, keeping its extension.
 
 * Requirements
 
@@ -100,7 +101,13 @@ Files are named ~<message-timestamp>==<url-hash>--<basename>~ (the
 Denote file-naming scheme), e.g.
 =20260416T071417==2f4a9c8d--photo.jpg=.  The name is a pure function
 of (URL, timestamp), so re-sweeps never refetch or overwrite, and
-the download directory lists chronologically.
+the download directory lists chronologically.  When the base name
+would push the file name past
+~jabber-media-autodownload-max-file-name-length~ bytes (255 by
+default, the per-name limit of ext4, XFS, Btrfs, APFS and NTFS;
+lower it on a file system with a smaller limit), the base name is
+cut from its end and its extension is kept.  The timestamp and
+signature are never shortened, so deduplication is unaffected.
 
 * Security notes
 
