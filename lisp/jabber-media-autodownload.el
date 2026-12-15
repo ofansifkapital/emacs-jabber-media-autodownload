@@ -5,7 +5,7 @@
 ;; Author: OfansifKapital <ofansifkapital@riseup.net>
 ;; Maintainer: OfansifKapital <ofansifkapital@riseup.net>
 ;; Package-Requires: ((emacs "29.1"))
-;; URL: https://codeberg.org/ofansifkapital/jabber-media-autodownload
+;; URL: https://github.com/ofansifkapital/emacs-jabber-media-autodownload
 ;; Keywords: comm
 
 ;; This file is not part of GNU Emacs or jabber.el.
