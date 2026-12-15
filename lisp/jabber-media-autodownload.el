@@ -43,7 +43,11 @@
 ;; "20260416T071417==2f4a9c8d--photo.jpg".  The name is a pure
 ;; function of (URL, timestamp), which makes "file already exists" the
 ;; whole deduplication story: sweeping again never refetches or
-;; overwrites, and the download directory lists chronologically.
+;; overwrites, and the download directory lists chronologically.  A
+;; title that would push the name past
+;; `jabber-media-autodownload-max-file-name-length' bytes is cut from
+;; its end (the extension is kept), so an attachment with a long name
+;; is saved instead of failing on every sweep.
 ;;
 ;; Safety: only http/https/aesgcm URLs are fetched (and aesgcm:// URLs
 ;; are converted to their https transport by jabber.el before any
@@ -105,6 +109,16 @@ Responses larger than this are discarded; nil disables the limit."
                  (const :tag "Unlimited" nil))
   :group 'jabber)
 
+(defcustom jabber-media-autodownload-max-file-name-length 255
+  "Longest file name this package writes, in bytes.
+Set it to the download directory's per-name limit (NAME_MAX):
+255 on ext4, XFS, Btrfs, tmpfs, APFS and NTFS; smaller on some
+encrypted or network file systems.  A title that would make a
+name longer is cut from its end, keeping its extension; the
+timestamp and signature are never shortened."
+  :type 'natnum
+  :group 'jabber)
+
 (defcustom jabber-media-autodownload-interval 15
   "Minutes between automatic sweeps while the mode is enabled.
 Sweeps are cheap: they read the local history database and skip
@@ -135,6 +149,48 @@ attachment.  Keep this list narrow: only hosts you control."
          (name (replace-regexp-in-string "[/\\\r\n\t[:cntrl:]]" "_" name)))
     (if (string-empty-p name) "attachment" name)))
 
+(defconst jabber-media-autodownload--temp-name-overhead
+  (+ (length ".part") 6)
+  "Bytes the temporary download name adds to the destination name.
+The temporary file is created by `make-temp-file' from the
+destination name plus \".part\", and `make-temp-file' appends a
+six-character random string (Emacs 29 and 30).  The title budget
+reserves these bytes, so the temporary name fits the file system
+limit exactly as the final name does.")
+
+(defun jabber-media-autodownload--cut-title (title budget)
+  "Return TITLE cut from its end to at most BUDGET bytes.
+The cut falls on a character boundary: BUDGET counts bytes
+\(`string-bytes'), and a multibyte character is never split.
+Titles keep their URL percent-encoding, so a cut landing inside an
+escape (\"Searc%2\") drops that incomplete escape as well."
+  (let ((end (length title)))
+    (while (> (string-bytes (substring title 0 end)) budget)
+      (setq end (1- end)))
+    (if (= end (length title))
+        title
+      (replace-regexp-in-string "%[0-9a-f]?\\'" "" (substring title 0 end)))))
+
+(defun jabber-media-autodownload--fit-title (title budget)
+  "Return TITLE cut from its end to at most BUDGET bytes.
+TITLE is left alone when it already fits.  Otherwise its extension
+is kept whole and the cut comes from the end of the stem, so
+viewers that go by the extension (image types Emacs has no magic
+bytes for, such as AVIF; `xdg-open') still recognise the file.  An
+extension that does not fit the budget is not kept."
+  (if (<= (string-bytes title) budget)
+      title
+    (let* ((extension (file-name-extension title))
+           (stem-length (- (length title) (length extension)
+                           (if extension 1 0)))
+           (extension-bytes (if extension (1+ (string-bytes extension)) 0)))
+      (if (or (not extension) (>= extension-bytes budget))
+          (jabber-media-autodownload--cut-title title budget)
+        (concat (jabber-media-autodownload--cut-title
+                 (substring title 0 stem-length)
+                 (- budget extension-bytes))
+                (substring title stem-length))))))
+
 (defun jabber-media-autodownload--filename (url timestamp)
   "Return the local file name for URL archived at TIMESTAMP.
 TIMESTAMP is a unix epoch integer: the message's timestamp as
@@ -142,13 +198,21 @@ recorded in the history database, i.e. when the message was sent,
 not when it reached a buffer.  The name follows Denote's
 file-naming scheme: the identifier is that UTC timestamp, the
 signature is a short hash of URL, and the title is the
-attachment's base name.  The name is deterministic, so repeated
-sweeps land on the same file name and existing files are never
-refetched or overwritten."
-  (format "%s==%s--%s"
-          (format-time-string "%Y%m%dT%H%M%S" timestamp t)
-          (substring (secure-hash 'sha1 url) 0 8)
-          (jabber-media-autodownload--url-basename url)))
+attachment's base name, cut from its end when the whole name
+would exceed `jabber-media-autodownload-max-file-name-length'
+bytes.  The name is deterministic, so repeated sweeps land on the
+same file name and existing files are never refetched or
+overwritten."
+  (let* ((prefix (format "%s==%s--"
+                         (format-time-string "%Y%m%dT%H%M%S" timestamp t)
+                         (substring (secure-hash 'sha1 url) 0 8)))
+         (budget (max 0 (- jabber-media-autodownload-max-file-name-length
+                           (string-bytes prefix)
+                           jabber-media-autodownload--temp-name-overhead))))
+    (concat prefix
+            (jabber-media-autodownload--fit-title
+             (jabber-media-autodownload--url-basename url)
+             budget))))
 
 (defun jabber-media-autodownload--aesgcm-url-re ()
   "Return the aesgcm URL regexp, preferring jabber.el's own."
@@ -349,12 +413,20 @@ redirect an attachment fetch onto a local or private host, and a
                   ;; rename is atomic within the filesystem, so DEST is
                   ;; never seen half-written; the temporary file is
                   ;; removed on any failure path below.
-                  (setq tmp (make-temp-file (concat dest ".part")))
                   (condition-case err
                       (progn
+                        ;; Creating the temporary file is inside the
+                        ;; handler too: a name the file system rejects
+                        ;; must be reported, not signalled out of the
+                        ;; process filter.
+                        (setq tmp (make-temp-file (concat dest ".part")))
                         ;; Write directly from the response buffer; the
-                        ;; buffer is already unibyte (raw bytes).
-                        (write-region (point) (point-max) tmp nil 'silent)
+                        ;; buffer is already unibyte (raw bytes).  The
+                        ;; temporary file is private to this download, so
+                        ;; it is not locked: its lock name (".#" plus the
+                        ;; file name) would be the one name past the limit.
+                        (let ((create-lockfiles nil))
+                          (write-region (point) (point-max) tmp nil 'silent))
                         (rename-file tmp dest t)
                         (setq tmp nil)
                         (message "jabber-media-autodownload: saved %s" dest))
